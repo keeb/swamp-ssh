@@ -27,6 +27,14 @@ export interface SshExecResult {
   stderr: string;
 }
 
+/** Options for a directory sync (`rsync`). */
+export interface SyncOptions {
+  /** rsync `--exclude` patterns, relative to the source dir. */
+  excludes?: string[];
+  /** Delete remote files that are gone locally (excluded paths are kept). */
+  delete?: boolean;
+}
+
 // Deno is available at runtime in the swamp model host. Declared here so the
 // type checker doesn't need --unstable for the namespace.
 // deno-lint-ignore no-explicit-any
@@ -101,43 +109,149 @@ export function buildUploadInvocation(
   };
 }
 
-function spawnExec(connection: SshConnection, command: string) {
-  const { bin, args } = buildExecInvocation(connection, command);
-  return new Deno.Command(bin, { args });
+/**
+ * Build the binary + argv for syncing a local directory's contents into a
+ * remote directory with rsync over the connection's ssh transport. Pure.
+ */
+export function buildSyncInvocation(
+  connection: SshConnection,
+  source: string,
+  dest: string,
+  opts: SyncOptions = {},
+): SshInvocation {
+  if ((connection.via ?? "key") === "tailscale") {
+    throw new Error(
+      "syncDir needs an ssh transport (key, bastion, proxy-command); via=tailscale has no rsync channel",
+    );
+  }
+  // rsync splits -e on whitespace but honours quotes, so quote any option
+  // (e.g. a ProxyCommand) that contains spaces.
+  const rsh = ["ssh", ...transportOpts(connection)]
+    .map((a) => /[\s'"]/.test(a) ? shellQuote(a) : a)
+    .join(" ");
+  return {
+    bin: "rsync",
+    args: [
+      "-az",
+      ...(opts.delete ? ["--delete"] : []),
+      "-e",
+      rsh,
+      ...(opts.excludes ?? []).flatMap((e) => ["--exclude", e]),
+      `${source.replace(/\/+$/, "")}/`,
+      `${connection.user}@${connection.host}:${dest.replace(/\/+$/, "")}/`,
+    ],
+  };
 }
 
+/**
+ * Remote shell command that atomically writes stdin to `dest` with `mode`
+ * (parent dir created; temp file is private until the final chmod+mv). Pure.
+ */
+export function buildWriteFileCommand(dest: string, mode: string): string {
+  if (!/^[0-7]{3,4}$/.test(mode)) throw new Error(`invalid file mode: ${mode}`);
+  const tmp = `${dest}.tmp-write`;
+  return [
+    `mkdir -p ${shellQuote(remoteDirname(dest))}`,
+    `(umask 077 && cat > ${shellQuote(tmp)})`,
+    `chmod ${mode} ${shellQuote(tmp)}`,
+    `mv -f ${shellQuote(tmp)} ${shellQuote(dest)}`,
+  ].join(" && ");
+}
+
+/** Parent directory of a remote POSIX path. Pure. */
+export function remoteDirname(path: string): string {
+  const trimmed = path.replace(/\/+$/, "");
+  const i = trimmed.lastIndexOf("/");
+  if (i < 0) return ".";
+  return i === 0 ? "/" : trimmed.slice(0, i);
+}
+
+async function run(
+  bin: string,
+  args: string[],
+  stdin?: string,
+): Promise<SshExecResult> {
+  const cmd = new Deno.Command(bin, {
+    args,
+    stdin: stdin === undefined ? "null" : "piped",
+    stdout: "piped",
+    stderr: "piped",
+  });
+  let result;
+  if (stdin === undefined) {
+    result = await cmd.output();
+  } else {
+    const child = cmd.spawn();
+    const writer = child.stdin.getWriter();
+    await writer.write(new TextEncoder().encode(stdin));
+    await writer.close();
+    result = await child.output();
+  }
+  return {
+    code: result.code,
+    stdout: new TextDecoder().decode(result.stdout),
+    stderr: new TextDecoder().decode(result.stderr),
+  };
+}
+
+/** Run a remote command; never throws on a non-zero exit. `stdin` is piped. */
+export function sshExecRaw(
+  connection: SshConnection,
+  command: string,
+  stdin?: string,
+): Promise<SshExecResult> {
+  const { bin, args } = buildExecInvocation(connection, command);
+  return run(bin, args, stdin);
+}
+
+/** Run a remote command; throws on a non-zero exit. `stdin` is piped. */
 export async function sshExec(
   connection: SshConnection,
   command: string,
+  stdin?: string,
 ): Promise<SshExecResult> {
-  const proc = spawnExec(connection, command);
-  const result = await proc.output();
-  const stdout = new TextDecoder().decode(result.stdout);
-  const stderr = new TextDecoder().decode(result.stderr);
+  const result = await sshExecRaw(connection, command, stdin);
   if (result.code !== 0) {
     throw new Error(
-      `SSH command failed (exit ${result.code}): ${stderr.slice(-500)}`,
+      `SSH command failed (exit ${result.code}): ${result.stderr.slice(-500)}`,
     );
   }
-  return { code: result.code, stdout, stderr };
+  return result;
 }
 
-export async function sshExecRaw(
+/** Sync a local directory's contents into a remote directory (rsync). */
+export async function sshSync(
   connection: SshConnection,
-  command: string,
-): Promise<SshExecResult> {
-  const proc = spawnExec(connection, command);
-  const result = await proc.output();
-  const stdout = new TextDecoder().decode(result.stdout);
-  const stderr = new TextDecoder().decode(result.stderr);
-  return { code: result.code, stdout, stderr };
+  source: string,
+  dest: string,
+  opts: SyncOptions = {},
+): Promise<string> {
+  await sshExec(connection, `mkdir -p ${shellQuote(dest)}`);
+  const { bin, args } = buildSyncInvocation(connection, source, dest, opts);
+  const result = await run(bin, ["--stats", ...args]);
+  if (result.code !== 0) {
+    throw new Error(`rsync ${source} failed: ${result.stderr.slice(-500)}`);
+  }
+  return result.stdout;
 }
 
+/** Write `content` to a remote file over stdin — never via argv. */
+export async function sshWriteFile(
+  connection: SshConnection,
+  dest: string,
+  content: string,
+  mode = "0600",
+): Promise<void> {
+  await sshExec(connection, buildWriteFileCommand(dest, mode), content);
+}
+
+/** Copy a local file to the remote host; the parent dir is created. */
 export async function sshUpload(
   connection: SshConnection,
   source: string,
   dest: string,
 ): Promise<void> {
+  await sshExec(connection, `mkdir -p ${shellQuote(remoteDirname(dest))}`);
   const { bin, args } = buildUploadInvocation(connection, source, dest);
 
   if ((connection.via ?? "key") === "tailscale") {
@@ -166,12 +280,8 @@ export async function sshUpload(
     }
   }
 
-  const scp = new Deno.Command(bin, { args });
-  const result = await scp.output();
-  if (result.code !== 0) {
-    const err = new TextDecoder().decode(result.stderr);
-    throw new Error(`scp failed: ${err}`);
-  }
+  const result = await run(bin, args);
+  if (result.code !== 0) throw new Error(`scp failed: ${result.stderr}`);
 }
 
 export async function waitForSsh(
@@ -192,6 +302,7 @@ export async function waitForSsh(
   return false;
 }
 
-function shellQuote(s: string): string {
+/** POSIX single-quote a string for a remote shell. */
+export function shellQuote(s: string): string {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }

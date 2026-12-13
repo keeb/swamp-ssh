@@ -1,8 +1,9 @@
 /**
  * @keeb/ssh/host model — general-purpose SSH operations.
  *
- * Exposes `exec`, `upload`, and `waitForConnection` methods for running
- * shell commands, copying files, and polling reachability over SSH.
+ * Exposes `exec`, `upload`, `syncDir`, `writeFile` and `waitForConnection`
+ * methods for running shell commands, copying files and directories, writing
+ * (secret) content without it touching argv, and polling reachability.
  *
  * Transport is selected by the `via` global argument:
  *   - "key"           plain ssh/scp (default)
@@ -14,7 +15,9 @@ import { z } from "npm:zod@4";
 import {
   type SshConnection,
   sshExec,
+  sshSync,
   sshUpload,
+  sshWriteFile,
   waitForSsh,
 } from "./lib/ssh.ts";
 
@@ -24,6 +27,7 @@ type ExecuteArgs = any;
 interface ExecuteContext {
   // deno-lint-ignore no-explicit-any
   globalArgs: any;
+  repoDir: string;
   writeResource(
     resource: string,
     name: string,
@@ -54,8 +58,35 @@ const ExecArgs = z.object({
 });
 
 const UploadArgs = z.object({
-  source: z.string().describe("Local source path"),
-  dest: z.string().describe("Remote destination path"),
+  source: z.string().describe(
+    "Local source path (relative paths resolve against the repo dir)",
+  ),
+  dest: z.string().describe(
+    "Remote destination path (parent dir is created)",
+  ),
+});
+
+const SyncDirArgs = z.object({
+  source: z.string().describe(
+    "Local directory (relative paths resolve against the repo dir); its contents are synced",
+  ),
+  dest: z.string().describe("Remote directory (created if missing)"),
+  excludes: z.array(z.string()).default([]).describe(
+    "rsync --exclude patterns, relative to source",
+  ),
+  delete: z.boolean().default(true).describe(
+    "Delete remote files missing locally (excluded paths are kept)",
+  ),
+});
+
+const WriteFileArgs = z.object({
+  dest: z.string().describe("Remote file path (parent dir is created)"),
+  content: z.string().meta({ sensitive: true }).describe(
+    "File content — streamed over stdin, never on the command line",
+  ),
+  mode: z.string().regex(/^[0-7]{3,4}$/).default("0600").describe(
+    "Octal file mode",
+  ),
 });
 
 const WaitForConnectionArgs = z.object({
@@ -71,11 +102,17 @@ const ResultSchema = z.object({
   via: z.string().optional(),
   source: z.string().optional(),
   dest: z.string().optional(),
+  bytes: z.number().optional(),
   connected: z.boolean().optional(),
   success: z.boolean().optional(),
   logs: z.string().optional(),
   timestamp: z.string(),
 });
+
+/** Resolve a local path against the repo dir unless it is absolute. */
+function localPath(repoDir: string, path: string): string {
+  return path.startsWith("/") ? path : `${repoDir}/${path}`;
+}
 
 function connectionFrom(
   globalArgs: ExecuteContext["globalArgs"],
@@ -98,7 +135,7 @@ export const model: {
   methods: Record<string, unknown>;
 } = {
   type: "@keeb/ssh/host",
-  version: "2026.05.14.1",
+  version: "2026.12.12.1",
   resources: {
     "result": {
       description: "SSH operation result",
@@ -147,7 +184,8 @@ export const model: {
         "Upload a file to a remote host via scp (or piped cat on tailscale)",
       arguments: UploadArgs,
       execute: async (args: ExecuteArgs, context: ExecuteContext) => {
-        const { source, dest } = args;
+        const { dest } = args;
+        const source = localPath(context.repoDir, args.source);
         const connection = connectionFrom(context.globalArgs);
         const logs: string[] = [];
         const log = (msg: string) => logs.push(msg);
@@ -165,6 +203,51 @@ export const model: {
           via: connection.via,
           success: true,
           logs: logs.join("\n"),
+          timestamp: new Date().toISOString(),
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+
+    syncDir: {
+      description:
+        "Sync a local directory's contents into a remote directory with rsync (delta transfer; key/bastion/proxy-command transports)",
+      arguments: SyncDirArgs,
+      execute: async (args: ExecuteArgs, context: ExecuteContext) => {
+        const { dest, excludes } = args;
+        const source = localPath(context.repoDir, args.source);
+        const connection = connectionFrom(context.globalArgs);
+        const stats = await sshSync(connection, source, dest, {
+          excludes,
+          delete: args.delete,
+        });
+        const handle = await context.writeResource("result", "result", {
+          source,
+          dest,
+          host: connection.host,
+          via: connection.via,
+          success: true,
+          logs: stats.trim(),
+          timestamp: new Date().toISOString(),
+        });
+        return { dataHandles: [handle] };
+      },
+    },
+
+    writeFile: {
+      description:
+        "Atomically write content to a remote file over stdin (secrets never appear in argv or the process list)",
+      arguments: WriteFileArgs,
+      execute: async (args: ExecuteArgs, context: ExecuteContext) => {
+        const { dest, content, mode } = args;
+        const connection = connectionFrom(context.globalArgs);
+        await sshWriteFile(connection, dest, content, mode);
+        const handle = await context.writeResource("result", "result", {
+          dest,
+          bytes: new TextEncoder().encode(content).length,
+          host: connection.host,
+          via: connection.via,
+          success: true,
           timestamp: new Date().toISOString(),
         });
         return { dataHandles: [handle] };

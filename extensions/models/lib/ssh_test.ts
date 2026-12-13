@@ -8,8 +8,11 @@
 import { assertEquals, assertThrows } from "jsr:@std/assert@1";
 import {
   buildExecInvocation,
+  buildSyncInvocation,
   buildUploadInvocation,
+  buildWriteFileCommand,
   isValidSshHost,
+  remoteDirname,
   transportOpts,
 } from "./ssh.ts";
 
@@ -205,4 +208,90 @@ Deno.test("isValidSshHost: rejects falsy, non-string, and sentinel values", () =
   assertEquals(isValidSshHost(123), false);
   assertEquals(isValidSshHost("null"), false);
   assertEquals(isValidSshHost("undefined"), false);
+});
+
+// ---------- buildSyncInvocation ----------
+
+Deno.test("sync invocation: key uses rsync over ssh with trailing-slash dirs", () => {
+  const { bin, args } = buildSyncInvocation(
+    { host: "10.0.0.1", user: "root" },
+    "/local/dir/",
+    "/remote/dir",
+    { excludes: ["node_modules/", ".env"], delete: true },
+  );
+  assertEquals(bin, "rsync");
+  assertEquals(args, [
+    "-az",
+    "--delete",
+    "-e",
+    `ssh ${STD_OPTS.join(" ")}`,
+    "--exclude",
+    "node_modules/",
+    "--exclude",
+    ".env",
+    "/local/dir/",
+    "root@10.0.0.1:/remote/dir/",
+  ]);
+});
+
+Deno.test("sync invocation: no --delete unless asked", () => {
+  const { args } = buildSyncInvocation({ host: "h", user: "u" }, "/a", "/b");
+  assertEquals(args.includes("--delete"), false);
+});
+
+Deno.test("sync invocation: proxy-command with spaces is quoted inside -e", () => {
+  const { args } = buildSyncInvocation(
+    {
+      host: "i-abc",
+      user: "ec2-user",
+      via: "proxy-command",
+      proxyCommand: "aws ssm start-session --target %h",
+    },
+    "/a",
+    "/b",
+  );
+  const rsh = args[args.indexOf("-e") + 1];
+  assertEquals(
+    rsh.endsWith(`-o 'ProxyCommand=aws ssm start-session --target %h'`),
+    true,
+  );
+});
+
+Deno.test("sync invocation: tailscale throws", () => {
+  assertThrows(
+    () =>
+      buildSyncInvocation(
+        { host: "node-01", user: "root", via: "tailscale" },
+        "/a",
+        "/b",
+      ),
+    Error,
+    "via=tailscale has no rsync channel",
+  );
+});
+
+// ---------- buildWriteFileCommand / remoteDirname ----------
+
+Deno.test("write-file command: private temp file, chmod, atomic mv", () => {
+  assertEquals(
+    buildWriteFileCommand("/opt/bot/.env", "0600"),
+    "mkdir -p '/opt/bot' && (umask 077 && cat > '/opt/bot/.env.tmp-write') && " +
+      "chmod 0600 '/opt/bot/.env.tmp-write' && " +
+      "mv -f '/opt/bot/.env.tmp-write' '/opt/bot/.env'",
+  );
+});
+
+Deno.test("write-file command: rejects a non-octal mode", () => {
+  assertThrows(
+    () => buildWriteFileCommand("/x", "777; rm -rf /"),
+    Error,
+    "invalid file mode",
+  );
+});
+
+Deno.test("remoteDirname: parent of absolute, root and relative paths", () => {
+  assertEquals(remoteDirname("/opt/bot/.env"), "/opt/bot");
+  assertEquals(remoteDirname("/etc"), "/");
+  assertEquals(remoteDirname("file"), ".");
+  assertEquals(remoteDirname("/opt/bot/"), "/opt");
 });

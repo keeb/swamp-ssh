@@ -1,6 +1,6 @@
 ---
 name: ssh
-description: Run remote commands, upload files, and wait for SSH reachability with the @keeb/ssh extension. Use when wiring SSH operations into swamp workflows or models — exec shell commands on a remote host, scp a file with `upload`, or block until a host's SSH is reachable with `waitForConnection`. Triggers on "ssh exec", "scp upload", "wait for ssh", "remote command over ssh", "@keeb/ssh", "ssh/host model", or when composing workflows with proxmox/docker/alpine/tailscale/nginx/prometheus/grafana/minecraft/terraria extensions that depend on this one.
+description: Run remote commands, upload files, and sync directories, write files over stdin, and wait for SSH reachability with the @keeb/ssh extension. Use when wiring SSH operations into swamp workflows or models — exec shell commands on a remote host, scp a file with `upload`, or block until a host's SSH is reachable with `waitForConnection`. Triggers on "ssh exec", "scp upload", "wait for ssh", "remote command over ssh", "@keeb/ssh", "ssh/host model", or when composing workflows with proxmox/docker/alpine/tailscale/nginx/prometheus/grafana/minecraft/terraria extensions that depend on this one.
 ---
 
 # @keeb/ssh
@@ -57,8 +57,8 @@ Result resource fields: `stdout`, `stderr`, `exitCode`, `command`, `host`,
 
 #### `upload`
 
-Copy a local file to the remote host. Internally shells out to `scp` (the method
-description says "rsync" — that's stale; it's plain scp).
+Copy a local file to the remote host with `scp` (relative `source` resolves
+against the repo dir; the remote parent dir is created).
 
 | Argument | Type   | Notes                 |
 | -------- | ------ | --------------------- |
@@ -66,6 +66,31 @@ description says "rsync" — that's stale; it's plain scp).
 | `dest`   | string | Remote path on `host` |
 
 Result fields: `source`, `dest`, `host`, `success`, `logs`, `timestamp`.
+
+#### `syncDir`
+
+Rsync a local directory's contents into a remote directory (delta transfer).
+Relative `source` paths resolve against the repo dir. Needs `rsync` on both
+ends; not available with `via: tailscale`.
+
+| Argument   | Type     | Default | Notes                                              |
+| ---------- | -------- | ------- | -------------------------------------------------- |
+| `source`   | string   | —       | Local directory                                    |
+| `dest`     | string   | —       | Remote directory (created)                         |
+| `excludes` | string[] | `[]`    | rsync `--exclude` patterns                         |
+| `delete`   | boolean  | `true`  | Remove remote files gone locally (excludes kept)   |
+
+#### `writeFile`
+
+Write `content` to a remote file over stdin (temp file + chmod + `mv`, so the
+swap is atomic). `content` is a sensitive argument: wire secrets with
+`vault.get(...)` and they never appear in argv or the remote process list.
+
+| Argument  | Type   | Default | Notes                      |
+| --------- | ------ | ------- | -------------------------- |
+| `dest`    | string | —       | Remote path (parent made)  |
+| `content` | string | —       | File body (sensitive)      |
+| `mode`    | string | `0600`  | Octal mode                 |
 
 #### `waitForConnection`
 
@@ -81,7 +106,7 @@ Result fields: `connected: true`, `host`, `logs`, `timestamp`.
 ## Resource
 
 One resource type: `result` — `lifetime: infinite`, `garbageCollection: 10`
-(retains the last 10 versions). All three methods write a single `result`
+(retains the last 10 versions). Every method write a single `result`
 handle.
 
 ## Workflow patterns
@@ -201,8 +226,7 @@ jobs:
   `proxyCommand`, raises before the connection attempt.
 - **`exec` throws on non-zero exit.** If you need to inspect a failing command's
   output, capture it remotely (`cmd; echo $?`) or wrap in `|| true`.
-- **`upload` is scp, not rsync.** No partial transfers, no delta sync, no
-  recursive flag is set — single files only by default.
+- **`upload` is scp, single files only.** Use `syncDir` for directories.
 - **`timeout` on `exec` is not enforced** by the implementation. Add remote-side
   guards for long commands.
 - **No vault integration.** Credentials are not pulled from a swamp vault; the

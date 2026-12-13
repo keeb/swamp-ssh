@@ -11,7 +11,9 @@ Remote command execution, file upload, and connection waiting over SSH.
 | Method | Description |
 |--------|-------------|
 | `exec` | Execute a command on the remote host |
-| `upload` | SCP a file to the remote host |
+| `upload` | SCP a file to the remote host (parent dir created) |
+| `syncDir` | Rsync a local directory's contents into a remote directory (`excludes`, `delete`) |
+| `writeFile` | Atomically write content (sensitive) to a remote file over stdin — never argv |
 | `waitForConnection` | Wait until SSH is reachable (with timeout) |
 
 #### Transports

@@ -1,7 +1,7 @@
 manifestVersion: 1
 name: "@keeb/ssh"
-version: "2026.05.14.1"
-description: "General-purpose SSH operations — exec, upload, wait for connection (https://github.com/keeb/swamp-ssh)"
+version: "2026.12.12.1"
+description: "General-purpose SSH operations — exec, upload, directory sync, file write, wait for connection (https://github.com/keeb/swamp-ssh)"
 repository: https://github.com/keeb/swamp-ssh
 additionalFiles:
   - README.md
